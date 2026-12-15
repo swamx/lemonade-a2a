@@ -60,6 +60,8 @@ def test_public_ip_literals_are_accepted() -> None:
         "https://[fc00::1]/",
         "https://[::ffff:127.0.0.1]/",
         "https://[::ffff:10.0.0.1]/",
+        "https://[64:ff9b::7f00:1]/",  # NAT64-embedded loopback
+        "https://[64:ff9b::a00:1]/",  # NAT64-embedded private IPv4
         # numeric host spellings the system resolver would turn into 127.0.0.1
         "https://2130706433/",
         "https://0x7f.1/",

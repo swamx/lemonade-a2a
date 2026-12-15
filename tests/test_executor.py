@@ -6,7 +6,8 @@ import pytest
 from a2a.types import Message, Part, Role, TaskState
 from a2a.utils.errors import ContentTypeNotSupportedError, InvalidParamsError
 
-from lemonade_a2a.executor import LemonadeAgentExecutor
+from lemonade_a2a.executor import LemonadeAgentExecutor, Turn
+from tests.telemetry_helpers import Recorder
 
 
 class FakeClient:
@@ -197,3 +198,23 @@ async def test_too_many_parts_are_invalid_params() -> None:
 
     with pytest.raises(InvalidParamsError):
         await LemonadeAgentExecutor(FakeClient(), max_input_parts=2).execute(context, FakeQueue())
+
+
+class EndlessClient:
+    async def stream(self, messages):
+        while True:
+            yield "chunk"
+
+
+@pytest.mark.asyncio
+async def test_closing_the_turn_generator_records_a_cancellation_not_a_failure() -> None:
+    recorder = Recorder()
+    executor = LemonadeAgentExecutor(EndlessClient(), telemetry=recorder.telemetry)
+    stream = executor.run_turn(Turn(text="hi"))
+    first = await stream.__anext__()
+    assert first.text == "chunk"
+    await stream.aclose()
+
+    assert recorder.total("lemonade_a2a.task.completed", state="canceled") == 1
+    assert recorder.total("lemonade_a2a.task.completed", state="failed") == 0
+    assert recorder.total("lemonade_a2a.task.active") == 0  # slot released

@@ -76,8 +76,10 @@ def _text_and_images(content: Any, *, images_allowed: bool) -> tuple[str, list[s
         if kind == "text" and isinstance(part.get("text"), str):
             texts.append(part["text"])
         elif kind == "image_url":
-            url = (part.get("image_url") or {}).get("url") if isinstance(part, dict) else None
-            match = _DATA_URL.match(url or "")
+            # ``image_url`` is ``{"url": ...}``; any other shape is a caller error (400), not a crash.
+            image = part.get("image_url") if isinstance(part, dict) else None
+            url = image.get("url") if isinstance(image, dict) else None
+            match = _DATA_URL.match(url) if isinstance(url, str) else None
             if not images_allowed:
                 raise RequestError("this agent does not accept images (LEMONADE_A2A_FILE_IMAGES)")
             if not match or match.group(1).lower() not in IMAGE_MEDIA_TYPES:

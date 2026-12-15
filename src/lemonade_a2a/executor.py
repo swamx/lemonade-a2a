@@ -267,6 +267,9 @@ class LemonadeAgentExecutor(AgentExecutor):
         label = part.filename or part.media_type or kind
         if kind == "data":
             body = json.dumps(MessageToDict(part.data), ensure_ascii=False, indent=1)
+            if len(body.encode("utf-8")) > self.max_file_bytes:
+                # Data parts are inlined into the prompt like a file: same bound.
+                raise InvalidParamsError(f"Data part exceeds the {self.max_file_bytes} byte limit")
             files.append(_fence(label, body))
             return
         if kind == "url":
@@ -560,7 +563,9 @@ class LemonadeAgentExecutor(AgentExecutor):
                 async for delta in self._deltas(turn):
                     yield delta
             outcome = "input_required" if turn.question else "completed"
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, GeneratorExit):
+            # A consumer that stops reading (``aclose()``) raises GeneratorExit, not
+            # CancelledError: it is a cancellation, not a failed turn.
             outcome = "canceled"
             raise
         finally:
