@@ -19,6 +19,8 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from importlib import import_module
+from types import SimpleNamespace
 from typing import Any
 
 from opentelemetry import metrics, trace
@@ -389,22 +391,30 @@ def _otlp_protocol(signal: str) -> str:
 
 
 def _import_otlp(signal: str):
-    module = {"TRACES": "trace_exporter", "METRICS": "metric_exporter", "LOGS": "_log_exporter"}[
-        signal
-    ]
+    # The log exporter module became public in 1.46 (``log_exporter``) but the
+    # private spelling has to keep working for older SDKs.
+    modules = {
+        "TRACES": ("trace_exporter",),
+        "METRICS": ("metric_exporter",),
+        "LOGS": ("log_exporter", "_log_exporter"),
+    }[signal]
     cls = {
         "TRACES": "OTLPSpanExporter",
         "METRICS": "OTLPMetricExporter",
         "LOGS": "OTLPLogExporter",
     }[signal]
     flavour = "grpc" if _otlp_protocol(signal) == "grpc" else "http"
-    try:
-        mod = __import__(f"opentelemetry.exporter.otlp.proto.{flavour}.{module}", fromlist=[cls])
-    except ImportError as exc:
-        raise TelemetryConfigError(
-            f"OTLP/{flavour} exporter is not installed; install lemonade-a2a[otel]"
-        ) from exc
-    return getattr(mod, cls)
+    for module in modules:
+        try:
+            mod = __import__(
+                f"opentelemetry.exporter.otlp.proto.{flavour}.{module}", fromlist=[cls]
+            )
+        except ImportError:
+            continue
+        return getattr(mod, cls)
+    raise TelemetryConfigError(
+        f"OTLP/{flavour} exporter is not installed; install lemonade-a2a[otel]"
+    )
 
 
 def setup_telemetry(settings, *, set_global: bool = False) -> Telemetry:
@@ -497,36 +507,119 @@ def setup_telemetry(settings, *, set_global: bool = False) -> Telemetry:
     )
 
 
+# The logs API moved from the private ``opentelemetry.sdk._logs`` to the public
+# ``opentelemetry.sdk.logs`` in SDK 1.46; try the public location first.
+_LOGS_MODULES = (
+    ("opentelemetry.sdk.logs", "opentelemetry.sdk.logs.export"),
+    ("opentelemetry.sdk._logs", "opentelemetry.sdk._logs.export"),
+)
+
+
+def _log_severity() -> Any:
+    """The ``SeverityNumber`` enum, from its public home when one exists."""
+    for module_name in ("opentelemetry.logs", "opentelemetry._logs"):
+        try:
+            return import_module(module_name).SeverityNumber
+        except (ImportError, AttributeError):
+            continue
+    raise ImportError("no OpenTelemetry SeverityNumber")
+
+
+def _log_sdk() -> SimpleNamespace:
+    """The logs SDK pieces, resolved across versions (the API moved in 1.46)."""
+    last: Exception | None = None
+    for module_name, export_name in _LOGS_MODULES:
+        try:
+            api = __import__(module_name, fromlist=["LoggerProvider"])
+            export = __import__(export_name, fromlist=["BatchLogRecordProcessor"])
+            records = __import__(f"{module_name}._internal", fromlist=["LogRecord"])
+            try:
+                console = export.ConsoleLogRecordExporter
+            except AttributeError:  # older SDKs call it ConsoleLogExporter
+                console = export.ConsoleLogExporter
+            return SimpleNamespace(
+                provider=api.LoggerProvider,
+                record=records.LogRecord,
+                severity=_log_severity(),
+                processor=export.BatchLogRecordProcessor,
+                console=console,
+            )
+        except (ImportError, AttributeError) as exc:
+            last = exc
+    raise TelemetryConfigError("log export needs lemonade-a2a[otel]") from last
+
+
+class _BridgeHandler(logging.Handler):
+    """Feed stdlib log records into an OTel log provider.
+
+    The SDK shipped ``LoggingHandler`` until 1.46 removed it; this does the same
+    job through the record API that both the old and the new layout share.
+    """
+
+    _LEVELS = (
+        (logging.CRITICAL, 21),  # FATAL
+        (logging.ERROR, 17),  # ERROR
+        (logging.WARNING, 13),  # WARN
+        (logging.INFO, 9),  # INFO
+        (logging.DEBUG, 5),  # DEBUG
+    )
+
+    def __init__(self, provider, record_cls, severity, *, level: int = logging.INFO) -> None:
+        super().__init__(level=level)
+        self._logger = provider.get_logger("lemonade_a2a")
+        self._record_cls = record_cls
+        self._severity = severity
+
+    def _severity_number(self, levelno: int) -> Any:
+        number = 1  # TRACE
+        for threshold, mapped in self._LEVELS:
+            if levelno >= threshold:
+                number = mapped
+                break
+        return self._severity(number)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # A log bridge must never break the call that logged.
+        try:
+            self._logger.emit(
+                self._record_cls(
+                    timestamp=int(record.created * 1e9),
+                    observed_timestamp=time.time_ns(),
+                    severity_text=record.levelname,
+                    severity_number=self._severity_number(record.levelno),
+                    body=self.format(record),
+                    attributes={
+                        "code.filepath": record.pathname,
+                        "code.lineno": record.lineno,
+                        "code.function": record.funcName,
+                    },
+                )
+            )
+        except Exception:  # noqa: BLE001 - logging must not raise into the caller
+            self.handleError(record)
+
+
 def _setup_logs(runtime: Runtime, resource, names: list[str], settings) -> None:
     """Optional OpenTelemetry log bridge (the SDK's logs API is still experimental)."""
-    try:
-        from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-        from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, ConsoleLogRecordExporter
-    except ImportError:
-        try:
-            from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-            from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
-            from opentelemetry.sdk._logs.export import (
-                ConsoleLogExporter as ConsoleLogRecordExporter,
-            )
-        except ImportError as exc:
-            raise TelemetryConfigError("log export needs lemonade-a2a[otel]") from exc
-    provider = LoggerProvider(resource=resource)
+    sdk = _log_sdk()
+    provider = sdk.provider(resource=resource)
     for name in names:
         if name == "console":
-            exporter = ConsoleLogRecordExporter()
+            exporter = sdk.console()
         elif name == "otlp":
             exporter = _import_otlp("LOGS")()
         else:
             raise TelemetryConfigError(f"unsupported OTEL_LOGS_EXPORTER: {name}")
         provider.add_log_record_processor(
-            BatchLogRecordProcessor(
+            sdk.processor(
                 exporter,
                 max_queue_size=settings.otel_buffer,
                 max_export_batch_size=min(512, settings.otel_buffer),
             )
         )
-    handler = LoggingHandler(level=logging.INFO, logger_provider=provider)
+    # Our own bridge instead of the SDK's ``LoggingHandler``: it was deprecated in
+    # 1.45 and removed in 1.46, and one code path behaves the same on every version.
+    handler = _BridgeHandler(provider, sdk.record, sdk.severity, level=logging.INFO)
     logging.getLogger("lemonade_a2a").addHandler(handler)
     runtime.logger_provider = provider
     runtime.log_handler = handler
