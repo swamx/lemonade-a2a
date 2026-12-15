@@ -77,7 +77,10 @@ an A2A Card.
   during validation and to a private/internal one at actual connect time.
   It covers both `client.sdk.A2AClient` (card resolution included, since the
   SDK's `ClientFactory` is handed the same guarded `httpx.AsyncClient`) and
-  the temporary `client.compat_v03.RemoteA2AClient`. Every answer of the
+  the temporary `client.compat_v03.RemoteA2AClient`, whose failures map into the
+  stable `client.errors` taxonomy (`AgentDiscoveryError`, `RemoteAgentUnavailable`,
+  `AgentAuthenticationError`, `TaskExecutionError`; `RemoteA2AError` is kept as a
+  `TaskExecutionError` subclass). Every answer of the
   lookup is vetted; the transport connects to the first and tries the next one
   only if the connection cannot be made (`localhost` often resolves to `::1`
   first while a server listens on `127.0.0.1`). A host allowlist

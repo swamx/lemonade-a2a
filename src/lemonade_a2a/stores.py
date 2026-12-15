@@ -53,6 +53,7 @@ class SqliteTaskStore(TaskStore):
         self._inner = DatabaseTaskStore(self._engine)
         self._live: set[str] = set()  # tasks this process is running (non-terminal)
         self._size = 0
+        self._trim_disabled = False
         telemetry.bind_store(lambda: self._size)
 
     def _create_private_file(self) -> None:
@@ -86,6 +87,7 @@ class SqliteTaskStore(TaskStore):
     async def delete(self, task_id: str, context: ServerCallContext) -> None:
         self._live.discard(task_id)
         await self._inner.delete(task_id, context)
+        await self._refresh_size()
 
     async def aclose(self) -> None:
         await self._engine.dispose()
@@ -112,22 +114,53 @@ class SqliteTaskStore(TaskStore):
         await self._inner.save(task, context)
         return task
 
+    async def _refresh_size(self) -> None:
+        """Keep the stored-task gauge accurate after a delete (best effort)."""
+        from sqlalchemy import text
+        from sqlalchemy.exc import SQLAlchemyError
+
+        try:
+            async with self._engine.connect() as connection:
+                self._size = (
+                    await connection.execute(text("SELECT COUNT(*) FROM tasks"))
+                ).scalar_one()
+        except SQLAlchemyError:  # pragma: no cover - a failed count must not fail delete
+            LOG.debug("could not recount stored tasks", exc_info=True)
+
     async def _trim(self) -> None:
         from sqlalchemy import bindparam, text
+        from sqlalchemy.exc import SQLAlchemyError
 
+        if self._trim_disabled:
+            return
+        # This borrows the SQL layout of the SDK's DatabaseTaskStore (a ``tasks`` table with
+        # a JSON ``status`` column), which is not a public contract: it is pinned by the
+        # a2a-sdk range. If a future SDK changes it, SQLite raises and trimming turns itself
+        # off with a warning instead of breaking every save.
         # Values are bound (never formatted into the statement): the terminal states and the limit.
         delete_oldest_finished = text(
             "DELETE FROM tasks WHERE id IN (SELECT id FROM tasks "
             "WHERE json_extract(status, '$.state') IN :states ORDER BY rowid ASC LIMIT :excess)"
         ).bindparams(bindparam("states", expanding=True))
-        async with self._engine.begin() as connection:
-            count = (await connection.execute(text("SELECT COUNT(*) FROM tasks"))).scalar_one()
-            excess = count - self.max_tasks
-            if excess > 0:
-                result = await connection.execute(
-                    delete_oldest_finished, {"states": list(_TERMINAL_NAMES), "excess": excess}
-                )
-                for _ in range(result.rowcount or 0):
-                    self.telemetry.eviction()
-                count -= result.rowcount or 0
-        self._size = count
+        try:
+            async with self._engine.begin() as connection:
+                count = (await connection.execute(text("SELECT COUNT(*) FROM tasks"))).scalar_one()
+                excess = count - self.max_tasks
+                if excess > 0:
+                    result = await connection.execute(
+                        delete_oldest_finished,
+                        {"states": list(_TERMINAL_NAMES), "excess": excess},
+                    )
+                    evicted = result.rowcount or 0
+                    for _ in range(evicted):
+                        self.telemetry.eviction()
+                    count -= evicted
+            self._size = count
+        except (SQLAlchemyError, ValueError) as exc:
+            self._trim_disabled = True
+            LOG.warning(
+                "Task-store trimming disabled: the tasks table does not have the shape this "
+                "a2a-sdk expects (%r); tasks will accumulate without a bound",
+                exc,
+                extra={"event": "task_store.trim_disabled"},
+            )

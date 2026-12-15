@@ -76,7 +76,7 @@ Maps Lemonade SSE deltas into A2A streaming events while preserving ordering and
 | `server.py` | FastAPI app, Agent Card, A2A routes (base URL plus legacy `/a2a/*` paths), middleware wiring, listener options (TLS / mutual TLS), startup warnings |
 | `middleware.py` | Authentication (named API keys → user), rate limiting, body-size limit, UTF-8 and content-type checks, client-disconnect signal, security headers |
 | `call_context.py` | Builds the A2A call context: the authenticated user (task owner) and the disconnect event |
-| `safe_urls.py` | Tested SSRF policy that must gate any future URL fetch or push-notification callback; unused while those features are off |
+| `safe_urls.py` | SSRF policy: shared address/DNS-name checks (used by `discovery` and the outbound transports) and the tested URL check that must gate any future server-side fetch or push-notification callback |
 | `telemetry.py`, `logging_setup.py` | OpenTelemetry facade (no-op when off) with lazy SDK setup, and JSON logging with trace ids ([observability.md](observability.md)) |
 | `registry.py`, `spec/` | The feature registry and compatibility manifest (JSON, shipped in the wheel) and the code that reads and resolves them ([specification.md](specification.md)) |
 | `compat.py`, `sdk_gap.py`, `cli.py` | `doctor` checks and probes, the SDK-gap report, and the `lemonade-a2a` command (`serve`, `agents`, `doctor`, `capabilities`, `config`, `support-bundle`) |

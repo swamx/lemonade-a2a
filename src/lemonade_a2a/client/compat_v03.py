@@ -12,16 +12,31 @@ from typing import Any
 import httpx
 
 from lemonade_a2a.client._ssrf_transport import SSRFGuardedTransport
-from lemonade_a2a.discovery import validate_remote_url
+from lemonade_a2a.client.errors import (
+    AgentAuthenticationError,
+    AgentDiscoveryError,
+    RemoteAgentUnavailable,
+    TaskExecutionError,
+)
+from lemonade_a2a.discovery import SSRFError, validate_remote_url
+
+AUTH_STATUSES = frozenset({401, 403})
 
 
-class RemoteA2AError(RuntimeError):
-    """Remote A2A invocation failed or returned an invalid response."""
+class RemoteA2AError(TaskExecutionError):
+    """Remote A2A invocation returned an invalid response.
+
+    Kept for callers written against the previous API; it is now part of the
+    stable :mod:`lemonade_a2a.client.errors` taxonomy (a ``TaskExecutionError``).
+    """
 
 
 class RemoteA2AClient:
     def __init__(self, endpoint: str, *, timeout: float = 30.0, allow_local: bool = False) -> None:
-        self.endpoint = validate_remote_url(endpoint, allow_local=allow_local)
+        try:
+            self.endpoint = validate_remote_url(endpoint, allow_local=allow_local)
+        except ValueError as exc:  # includes SSRFError
+            raise AgentDiscoveryError(f"remote agent endpoint is not allowed: {exc}") from exc
         self.timeout = timeout
         self.allow_local = allow_local
 
@@ -50,9 +65,25 @@ class RemoteA2AClient:
         async with httpx.AsyncClient(
             timeout=self.timeout, follow_redirects=False, transport=transport, trust_env=False
         ) as client:
-            response = await client.post(self.endpoint, json=payload)
-            response.raise_for_status()
-            envelope = response.json()
+            try:
+                response = await client.post(self.endpoint, json=payload)
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in AUTH_STATUSES:
+                    raise AgentAuthenticationError(
+                        f"remote agent refused the caller (HTTP {exc.response.status_code})"
+                    ) from exc
+                raise RemoteA2AError(
+                    f"remote agent rejected the request (HTTP {exc.response.status_code})"
+                ) from exc
+            except SSRFError as exc:
+                raise AgentDiscoveryError(f"remote agent address is not allowed: {exc}") from exc
+            except httpx.HTTPError as exc:  # timeouts, DNS, refused connections
+                raise RemoteAgentUnavailable("remote agent could not be contacted") from exc
+            try:
+                envelope = response.json()
+            except ValueError as exc:
+                raise RemoteA2AError("Remote A2A response is not JSON") from exc
         if not isinstance(envelope, dict) or envelope.get("jsonrpc") != "2.0":
             raise RemoteA2AError("Unexpected remote JSON-RPC response")
         if envelope.get("id") != request_id:
