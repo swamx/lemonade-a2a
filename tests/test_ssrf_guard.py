@@ -101,6 +101,16 @@ def test_is_global_unwraps_ipv4_mapped_ipv6():
     assert _is_global(public_mapped)
 
 
+def test_is_global_unwraps_nat64_and_discovery_refuses_it():
+    from lemonade_a2a.discovery import validate_remote_url
+
+    assert not _is_global(ipaddress.ip_address("64:ff9b::7f00:1"))  # 127.0.0.1
+    assert not _is_global(ipaddress.ip_address("64:ff9b::a00:1"))  # 10.0.0.1
+    assert _is_global(ipaddress.ip_address("64:ff9b::5db8:d822"))  # 93.184.216.34
+    with pytest.raises(SSRFError):
+        validate_remote_url("https://[64:ff9b::7f00:1]/a2a")
+
+
 @pytest.mark.asyncio
 async def test_transport_pins_connection_and_rejects_rebinding(monkeypatch):
     """Simulates DNS rebinding: resolution flips to a private address.

@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
+from ..safe_urls import MAX_URL_LENGTH, UnsafeURL, is_public_address, public_dns_name
+
 
 class SSRFError(ValueError):
     """A remote agent host failed SSRF validation (private/internal target)."""
@@ -21,38 +23,41 @@ class AgentLocation:
 
 
 def validate_remote_url(url: str, *, allow_local: bool = False) -> str:
+    if not isinstance(url, str) or not url or len(url) > MAX_URL_LENGTH:
+        raise ValueError("Invalid remote agent URL")
+    if any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("Invalid remote agent URL")
     parsed = urlsplit(url)
-    if parsed.scheme not in (("https", "http") if allow_local else ("https",)):
+    if parsed.scheme.lower() not in (("https", "http") if allow_local else ("https",)):
         raise ValueError("Remote URLs must use HTTPS")
     if not parsed.hostname or parsed.username or parsed.password or parsed.fragment or parsed.query:
         raise ValueError("Invalid remote agent URL")
-    host = parsed.hostname.lower()
-    if not allow_local:
-        if host == "localhost" or host.endswith(".local"):
-            raise SSRFError("Private or local agent URLs are not allowed")
-        try:
-            address = ipaddress.ip_address(host)
-        except ValueError:
-            address = None  # Not a literal IP (e.g. a domain name); DNS is resolved later.
-        if address is not None and not _is_global(address):
+    if allow_local:
+        return url
+    host = parsed.hostname.rstrip(".").lower()
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None  # Not a literal IP (e.g. a domain name); DNS is resolved later.
+    if literal is not None:
+        if not is_public_address(literal):
             raise SSRFError("Non-public IP addresses are not allowed")
+        return url
+    try:
+        public_dns_name(host)
+    except UnsafeURL as exc:
+        raise SSRFError("Private or local agent URLs are not allowed") from exc
     return url
 
 
 def _is_global(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Reject public-but-sensitive ranges that `is_global` alone lets through.
+    """Whether an address is publicly routable, after unwrapping IPv6 wrappers.
 
-    `is_global` excludes private/loopback/link-local ranges but not every
-    cloud metadata or carrier-grade-NAT range (e.g. 169.254.169.254, used by
-    AWS/GCP/Azure instance metadata services, is link-local and so already
-    excluded, but IPv4-mapped IPv6 and NAT64 addresses need unwrapping first).
+    Delegates to :func:`lemonade_a2a.safe_urls.is_public_address` so discovery and
+    the URL policy cannot drift: both now reject IPv4-mapped, 6to4, Teredo and
+    NAT64 addresses that hide a private IPv4 target.
     """
-    if isinstance(address, ipaddress.IPv6Address):
-        mapped = address.ipv4_mapped or address.sixtofour or address.teredo
-        if mapped is not None:
-            unwrapped = mapped[0] if isinstance(mapped, tuple) else mapped
-            return _is_global(ipaddress.ip_address(unwrapped))
-    return address.is_global
+    return is_public_address(address)
 
 
 async def resolve_pinned_addresses(hostname: str, *, allow_local: bool = False) -> list[str]:

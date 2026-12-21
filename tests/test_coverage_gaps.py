@@ -171,7 +171,10 @@ def test_global_providers_are_installed_only_when_asked(clean_env, monkeypatch) 
 
 
 def test_log_export_bridges_the_adapter_logger(clean_env, monkeypatch) -> None:
-    import opentelemetry.sdk._logs.export as log_export
+    try:  # the logs export module moved in SDK 1.46
+        import opentelemetry.sdk.logs.export as log_export
+    except ImportError:
+        import opentelemetry.sdk._logs.export as log_export
 
     seen = []
 
@@ -226,7 +229,7 @@ def test_missing_log_sdk_is_reported(clean_env, monkeypatch) -> None:
     real_import = builtins.__import__
 
     def refuse(name, *args, **kwargs):
-        if name.startswith("opentelemetry.sdk._logs"):
+        if name.startswith(("opentelemetry.sdk.logs", "opentelemetry.sdk._logs")):
             raise ImportError(name)
         return real_import(name, *args, **kwargs)
 

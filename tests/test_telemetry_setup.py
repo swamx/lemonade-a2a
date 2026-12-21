@@ -326,6 +326,55 @@ def test_external_profile_refuses_plaintext_otlp_unless_accepted(monkeypatch) ->
     Settings(**_EXTERNAL, otel_enabled=True)  # a local collector is fine
 
 
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    ],
+)
+def test_external_profile_checks_every_otlp_endpoint(monkeypatch, variable) -> None:
+    monkeypatch.setenv(variable, "http://collector.example.com:4318")
+    with pytest.raises(ValueError, match="TLS OTLP"):
+        Settings(**_EXTERNAL, otel_enabled=True)
+
+
+def test_external_profile_scheme_is_case_insensitive_and_ipv6_loopback_is_local(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "HTTP://collector.example.com:4318")
+    with pytest.raises(ValueError, match="TLS OTLP"):
+        Settings(**_EXTERNAL, otel_enabled=True)
+    for endpoint in ("http://[::1]:4318", "http://[::1]", "http://localhost"):
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
+        Settings(**_EXTERNAL, otel_enabled=True)  # loopback, parsed with urlsplit
+
+
+def test_external_profile_checks_the_environment_mapping_it_was_given(monkeypatch) -> None:
+    for variable in (
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    env = {
+        "LEMONADE_A2A_OTEL": "1",
+        "LEMONADE_A2A_PROFILE": "external",
+        "LEMONADE_A2A_API_KEY": "k",
+        "LEMONADE_A2A_SSL_CERTFILE": "c",
+        "LEMONADE_A2A_SSL_KEYFILE": "k",
+        "LEMONADE_A2A_RATE_LIMIT_PER_MINUTE": "60",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://collector.example.com:4318",
+    }
+    with pytest.raises(ValueError, match="TLS OTLP"):
+        Settings.from_env(env)
+    env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = "https://collector.example.com:4318"
+    assert Settings.from_env(env).otel_enabled
+
+
 def test_capture_and_log_format_are_validated() -> None:
     with pytest.raises(ValueError, match="CAPTURE"):
         Settings(otel_capture="everything")

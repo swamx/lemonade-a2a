@@ -125,6 +125,17 @@ def test_bad_requests_get_a_clear_400(backend, body, message) -> None:
     assert message in response.json()["error"]["message"]
 
 
+def test_malformed_image_url_is_a_400_not_a_500(backend) -> None:
+    with TestClient(create_app(Settings(accept_files=True, accept_images=True))) as client:
+        for value in ("not-a-dict", 5, ["x"], {"url": 7}):
+            response = chat(
+                client,
+                [{"role": "user", "content": [{"type": "image_url", "image_url": value}]}],
+            )
+            assert response.status_code == 400, value
+            assert response.json()["error"]["type"] == "invalid_request_error"
+
+
 def test_images_need_the_image_setting_and_inline_data(backend) -> None:
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0K"}}
     remote = {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}}

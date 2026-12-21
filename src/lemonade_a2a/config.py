@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 # Port 9000 is Lemonade Server's WebSocket port on a default install, so the
 # adapter must not claim it.
@@ -18,6 +19,37 @@ LOG_FORMATS = ("text", "json")
 COMPAT_MODES = ("off", "warn", "strict")
 SECRET_FIELDS = frozenset({"api_key", "api_keys", "lemonade_api_key", "marketplace_api_key"})
 MARKETPLACE_REPLY_MODES = ("compose", "relay")
+# Every OTLP endpoint variable the OpenTelemetry exporters read; a per-signal value
+# overrides the base one, so all of them must be checked.
+OTLP_ENDPOINT_VARS = (
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+)
+
+
+def plaintext_otlp_endpoints(env: Mapping[str, str]) -> list[str]:
+    """The names of OTLP endpoint variables that would send telemetry in cleartext.
+
+    A loopback collector is fine. An endpoint that cannot be parsed counts as a
+    violation (fail closed): the exporters may still use it. Only variable names
+    are returned, never endpoint values (which can carry credentials).
+    """
+    found: list[str] = []
+    for name in OTLP_ENDPOINT_VARS:
+        endpoint = (env.get(name) or "").strip()
+        if not endpoint:
+            continue
+        try:
+            parts = urlsplit(endpoint)
+            host = (parts.hostname or "").lower()
+        except ValueError:
+            found.append(name)
+            continue
+        if parts.scheme.lower() == "http" and host not in LOOPBACK_HOSTS:
+            found.append(name)
+    return found
 
 
 def parse_api_keys(spec: str) -> dict[str, str]:
@@ -229,7 +261,7 @@ class Settings:
                 )
             self._check_external_telemetry()
 
-    def _check_external_telemetry(self) -> None:
+    def _check_external_telemetry(self, env: Mapping[str, str] | None = None) -> None:
         if not self.otel_enabled:
             return
         if self.otel_capture == "content":
@@ -237,16 +269,14 @@ class Settings:
                 "profile 'external' refuses LEMONADE_A2A_OTEL_CAPTURE=content "
                 "(prompts and responses would leave the host)"
             )
-        endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "")
-        host = endpoint.split("://", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0].strip("[]")
-        if (
-            endpoint.startswith("http://")
-            and host not in LOOPBACK_HOSTS
-            and not self.otel_allow_plaintext
-        ):
+        if self.otel_allow_plaintext:
+            return
+        violations = plaintext_otlp_endpoints(os.environ if env is None else env)
+        if violations:
             raise ValueError(
                 "profile 'external' needs a TLS OTLP endpoint (https://...); "
-                "set LEMONADE_A2A_OTEL_ALLOW_PLAINTEXT=1 to accept plaintext"
+                f"plaintext to {', '.join(violations)} would leave the host unencrypted. "
+                "Set LEMONADE_A2A_OTEL_ALLOW_PLAINTEXT=1 to accept plaintext"
             )
 
     def _apply_feature_flags(self) -> None:
@@ -280,7 +310,13 @@ class Settings:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
-        return cls(**cls.env_values(env))
+        env = os.environ if env is None else env
+        settings = cls(**cls.env_values(env))
+        if env is not os.environ:
+            # ``__post_init__`` checked the process environment; also check the mapping
+            # this instance was actually built from (tests and embedded use pass one).
+            settings._check_external_telemetry(env)
+        return settings
 
     @classmethod
     def load(
@@ -306,7 +342,10 @@ class Settings:
             **dict.fromkeys(env_values, "env"),
             **dict.fromkeys(cli_values, "cli"),
         }
-        return cls(**merged), sources
+        settings = cls(**merged)
+        if env is not os.environ:
+            settings._check_external_telemetry(env)
+        return settings, sources
 
     # ----- introspection (config show / schema) -------------------------------------
 

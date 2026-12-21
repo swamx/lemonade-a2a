@@ -298,6 +298,40 @@ async def test_delete_forgets_the_task(tmp_path) -> None:
     await store.aclose()
 
 
+async def test_delete_updates_the_stored_task_gauge(tmp_path) -> None:
+    recorder = Recorder()
+    store = SqliteTaskStore(tmp_path / "tasks.sqlite", max_tasks=10, telemetry=recorder.telemetry)
+    await store.save(_task("t", TaskState.TASK_STATE_COMPLETED), _context())
+    await store.save(_task("u", TaskState.TASK_STATE_COMPLETED), _context())
+    stored = recorder.total("lemonade_a2a.store.tasks")
+    await store.delete("t", _context())
+    after = recorder.total("lemonade_a2a.store.tasks")
+
+    assert stored == 2
+    assert after == 1
+    assert store._size == 1
+    await store.aclose()
+
+
+async def test_trimming_disables_itself_if_the_sdk_schema_changes(tmp_path) -> None:
+    from sqlalchemy import text
+
+    store = SqliteTaskStore(tmp_path / "tasks.sqlite", max_tasks=10)
+    await store.save(_task("done", TaskState.TASK_STATE_COMPLETED), _context())
+    await store.save(_task("done-2", TaskState.TASK_STATE_COMPLETED), _context())
+    store.max_tasks = 1  # the next save/trim would evict one task
+    # Simulate an a2a-sdk whose status column is not JSON any more: the raw query fails.
+    async with store._engine.begin() as connection:
+        await connection.execute(text("UPDATE tasks SET status = 'not-json'"))
+    await store._trim()
+
+    assert store._trim_disabled is True
+    # Saving still works and no longer attempts to trim.
+    await store.save(_task("done-3", TaskState.TASK_STATE_COMPLETED), _context())
+    assert await store.get("done-3", _context()) is not None
+    await store.aclose()
+
+
 def test_the_bound_must_be_positive(tmp_path) -> None:
     with pytest.raises(ValueError, match="positive"):
         SqliteTaskStore(tmp_path / "x.sqlite", max_tasks=0)

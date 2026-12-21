@@ -292,6 +292,15 @@ def test_text_files_data_and_references_reach_the_model_fenced() -> None:
     assert read(executor, Part(raw=b"only a file")).text.startswith("<file")
 
 
+def test_an_oversized_data_part_is_refused() -> None:
+    data = Part(media_type="application/json")
+    data.data.struct_value.CopyFrom(Struct())
+    data.data.struct_value.update({"city": "Austin"})
+    executor = LemonadeAgentExecutor(None, accept_files=True, max_file_bytes=8)
+    with pytest.raises(InvalidParamsError, match="Data part exceeds"):
+        read(executor, Part(text="hi"), data)
+
+
 def test_images_go_to_the_model_as_image_url_parts() -> None:
     executor = LemonadeAgentExecutor(None, accept_files=True, accept_images=True)
     turn = read(executor, Part(text="What is this?"), Part(raw=b"\x89PNG", media_type="image/png"))

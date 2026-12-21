@@ -179,19 +179,23 @@ class LemonadeClient:
                 ) as response:
                     span.set_attribute("http.response.status_code", response.status_code)
                     response.raise_for_status()
+                    event_lines: list[str] = []
                     async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
+                        if line == "":  # a blank line ends one SSE event
+                            if event_lines:
+                                for delta in self._event_deltas(event_lines):
+                                    yield delta
+                                event_lines.clear()
                             continue
-                        raw = line[5:].strip()
-                        if not raw or raw == "[DONE]":
+                        if line.startswith(":"):
+                            continue  # comment / keep-alive
+                        field, _, value = line.partition(":")
+                        if field != "data":
                             continue
-                        event = json.loads(raw)
-                        self._record_usage(event)
-                        content, reasoning = _delta_parts(event)
-                        if reasoning:
-                            yield Delta("reasoning", reasoning)
-                        if content:
-                            yield Delta("content", content)
+                        event_lines.append(value.removeprefix(" "))
+                    if event_lines:  # last event without a trailing blank line
+                        for delta in self._event_deltas(event_lines):
+                            yield delta
                 telemetry.backend_ok()
             except BaseException as exc:
                 # Cancellation, deadlines and a consumer that stops reading are not backend failures.
@@ -205,6 +209,21 @@ class LemonadeClient:
                 telemetry.backend_call(time.perf_counter() - started, self.model, failure)
         finally:
             span.end()
+
+    def _event_deltas(self, lines: list[str]) -> list[Delta]:
+        """Deltas from one SSE event (its ``data:`` lines joined per the SSE spec)."""
+        raw = "\n".join(lines).strip()
+        if not raw or raw == "[DONE]":
+            return []
+        event = json.loads(raw)
+        self._record_usage(event)
+        content, reasoning = _delta_parts(event)
+        deltas = []
+        if reasoning:
+            deltas.append(Delta("reasoning", reasoning))
+        if content:
+            deltas.append(Delta("content", content))
+        return deltas
 
     def _record_usage(self, event: object) -> None:
         usage = event.get("usage") if isinstance(event, dict) else None
