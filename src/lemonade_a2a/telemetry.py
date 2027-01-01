@@ -498,19 +498,31 @@ def setup_telemetry(settings, *, set_global: bool = False) -> Telemetry:
 
 
 def _setup_logs(runtime: Runtime, resource, names: list[str], settings) -> None:
-    """Optional OpenTelemetry log bridge (the SDK's logs API is still experimental)."""
+    """Bridge only the adapter logger, without installing global instrumentation."""
     try:
-        from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-        from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, ConsoleLogRecordExporter
-    except ImportError:
         try:
-            from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-            from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
-            from opentelemetry.sdk._logs.export import (
-                ConsoleLogExporter as ConsoleLogRecordExporter,
+            from opentelemetry.instrumentation.logging.handler import LoggingHandler
+        except ImportError:  # Older instrumentation releases shipped the handler in the SDK.
+            from opentelemetry.sdk._logs import LoggingHandler
+
+        try:
+            from opentelemetry.sdk.logs import LoggerProvider
+            from opentelemetry.sdk.logs.export import (
+                BatchLogRecordProcessor,
+                ConsoleLogRecordExporter,
             )
-        except ImportError as exc:
-            raise TelemetryConfigError("log export needs lemonade-a2a[otel]") from exc
+        except ImportError:  # Before the stable logs namespace.
+            from opentelemetry.sdk._logs import LoggerProvider
+            from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+
+            try:
+                from opentelemetry.sdk._logs.export import ConsoleLogRecordExporter
+            except ImportError:
+                from opentelemetry.sdk._logs.export import (
+                    ConsoleLogExporter as ConsoleLogRecordExporter,
+                )
+    except ImportError as exc:
+        raise TelemetryConfigError("log export needs lemonade-a2a[otel]") from exc
     provider = LoggerProvider(resource=resource)
     for name in names:
         if name == "console":
