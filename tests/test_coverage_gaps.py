@@ -171,7 +171,10 @@ def test_global_providers_are_installed_only_when_asked(clean_env, monkeypatch) 
 
 
 def test_log_export_bridges_the_adapter_logger(clean_env, monkeypatch) -> None:
-    import opentelemetry.sdk._logs.export as log_export
+    try:
+        import opentelemetry.sdk.logs.export as log_export
+    except ImportError:
+        import opentelemetry.sdk._logs.export as log_export
 
     seen = []
 
@@ -198,12 +201,17 @@ def test_log_export_bridges_the_adapter_logger(clean_env, monkeypatch) -> None:
     monkeypatch.setenv("OTEL_METRICS_EXPORTER", "none")
     monkeypatch.setenv("OTEL_LOGS_EXPORTER", "console")
 
+    root_handlers = logging.getLogger().handlers[:]
     result = setup_telemetry(Settings(otel_enabled=True))
-    logging.getLogger("lemonade_a2a.test").warning("bridged line")
-    result.shutdown(2)
+    try:
+        assert logging.getLogger().handlers == root_handlers
+        logging.getLogger("lemonade_a2a.test").warning("bridged line")
+    finally:
+        result.shutdown(2)
+    assert result.runtime.log_handler not in logging.getLogger("lemonade_a2a").handlers
 
     bodies = [str(getattr(getattr(item, "log_record", item), "body", "")) for item in seen]
-    assert any("bridged line" in body for body in bodies), bodies
+    assert sum("bridged line" in body for body in bodies) == 1, bodies
     assert result.runtime.log_handler is not None
 
 
@@ -226,7 +234,7 @@ def test_missing_log_sdk_is_reported(clean_env, monkeypatch) -> None:
     real_import = builtins.__import__
 
     def refuse(name, *args, **kwargs):
-        if name.startswith("opentelemetry.sdk._logs"):
+        if name.startswith(("opentelemetry.sdk._logs", "opentelemetry.sdk.logs")):
             raise ImportError(name)
         return real_import(name, *args, **kwargs)
 
